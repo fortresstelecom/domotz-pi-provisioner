@@ -1,0 +1,336 @@
+#!/usr/bin/env bash
+# Domotz Pi Provisioner v1.1.0-beta.5 (field-test candidate)
+# License: MIT. Review before running as root.
+set -u
+set -o pipefail
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; export PATH
+umask 027
+VERSION=1.1.0-beta.5
+SNAP=domotzpro-agent-publicstore
+MODE=''; MIGRATE=false; VLANS=false; ACTION=provision
+RESTART_DOMOTZ=${RESTART_DOMOTZ:-auto}
+REBOOT_TIME=${REBOOT_TIME:-02:00}
+ROLLBACK_SECONDS=${ROLLBACK_SECONDS:-300}
+DYNAVLAN_VERSION=${DYNAVLAN_VERSION:-v0.3.0}
+DYNAVLAN_INSTALLER_SHA256=${DYNAVLAN_INSTALLER_SHA256:-}
+LOGDIR=/var/log/domotz-pi-provisioner
+STATEDIR=/var/lib/domotz-pi-provisioner
+MIGDIR=$STATEDIR/network-migration
+LOG=$LOGDIR/setup.log
+BACKUP=/var/backups/domotz-pi-provisioner
+LAUNCHER=/usr/local/sbin/domotz-pi-provisioner
+STATE=$MIGDIR/state
+ARCHIVE=$MIGDIR/network-backup.tar.gz
+ROLLBACK=/usr/local/sbin/domotz-network-rollback
+NETPLAN=/etc/netplan/01-domotz-uplink.yaml
+ERRORS=0; WARNINGS=0; INSTALLED=false; EXISTING=false; RESTARTED=false
+WEBUI=''; PENDING_BEFORE=0; PENDING_AFTER=0; REBOOT_REQUIRED=false
+pass(){ printf '[PASS] %s\n' "$*"; }
+info(){ printf '[INFO] %s\n' "$*"; }
+warn(){ WARNINGS=$((WARNINGS+1)); printf '[WARN] %s\n' "$*"; }
+fail(){ ERRORS=$((ERRORS+1)); printf '[FAIL] %s\n' "$*"; }
+section(){ printf '\n==============================================================================\n%s\n==============================================================================\n' "$*"; }
+reject_link(){ [[ ! -L "$1" ]] || { fail "Refusing symlink destination: $1"; exit 1; }; }
+backup_once(){ local f=$1 target; [[ -f "$f" ]] || return 0; target="$BACKUP/$(tr / _ <<<"${f#/}").original"; reject_link "$target"; [[ -e "$target" ]] || cp -a "$f" "$target"; }
+help(){ cat <<'HELP'
+Usage: sudo ./domotz-pi-provisioner-v1.1.0-beta.5.sh [--yolo] [--migrate-network] [--discover-vlans]
+       sudo ./domotz-pi-provisioner-v1.1.0-beta.5.sh --commit-network-migration
+       sudo ./domotz-pi-provisioner-v1.1.0-beta.5.sh --rollback-network-migration
+Normal runs preserve existing network configuration. Migration and VLAN application are opt-in.
+For first-time dynavlan installation set DYNAVLAN_INSTALLER_SHA256 to a trusted, reviewed digest.
+HELP
+}
+while (($#)); do
+ case "$1" in
+  --yolo) MODE=yolo;;
+  --migrate-network) MIGRATE=true;;
+  --discover-vlans) VLANS=true;;
+  --commit-network-migration) ACTION=commit;;
+  --rollback-network-migration) ACTION=rollback;;
+  -h|--help) help; exit 0;;
+  *) echo "Unknown option: $1"; exit 2;;
+ esac
+ shift
+done
+[[ $EUID -eq 0 ]] || { echo 'Run as root with sudo.'; exit 1; }
+[[ "$RESTART_DOMOTZ" == auto || "$RESTART_DOMOTZ" == true || "$RESTART_DOMOTZ" == false ]] || exit 2
+[[ "$REBOOT_TIME" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || exit 2
+[[ "$ROLLBACK_SECONDS" =~ ^[0-9]+$ ]] && ((ROLLBACK_SECONDS>=180 && ROLLBACK_SECONDS<=1800)) || { echo 'ROLLBACK_SECONDS must be 180-1800'; exit 2; }
+for d in "$LOGDIR" "$STATEDIR" "$BACKUP" "$MIGDIR"; do reject_link "$d"; install -d -o root -g root -m 0700 "$d"; done
+reject_link "$LOG"
+touch "$LOG"; chmod 0600 "$LOG"
+exec 9>/run/lock/domotz-pi-provisioner.lock
+flock -n 9 || { echo 'Another provisioner is running.'; exit 1; }
+exec > >(tee -a "$LOG") 2>&1
+# Persistent rollback is an independent executable and systemd timer; it does not
+# depend on the SSH session or this script continuing to run.
+write_rollback(){
+ reject_link "$ROLLBACK"
+ cat >"$ROLLBACK" <<'RB'
+#!/usr/bin/env bash
+set -u
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+STATE=/var/lib/domotz-pi-provisioner/network-migration/state
+ARCHIVE=/var/lib/domotz-pi-provisioner/network-migration/network-backup.tar.gz
+exec >>/var/log/domotz-pi-provisioner/setup.log 2>&1
+[[ -r "$STATE" ]] || exit 1
+. "$STATE"
+[[ "${PENDING:-false}" == true ]] || exit 0
+tar -tzf "$ARCHIVE" >/dev/null || exit 1
+rm -f /etc/netplan/01-domotz-uplink.yaml
+tar -xzf "$ARCHIVE" -C / || exit 1
+systemctl enable NetworkManager.service >/dev/null 2>&1 || true
+systemctl disable --now systemd-networkd.service systemd-networkd.socket >/dev/null 2>&1 || true
+systemctl restart NetworkManager.service || exit 1
+sleep 10
+systemctl is-active --quiet NetworkManager || exit 1
+ping -c 2 -W 2 "$GW" >/dev/null 2>&1 || exit 1
+sed -i 's/^PENDING=.*/PENDING=false/' "$STATE"
+systemctl disable --now domotz-network-rollback.timer >/dev/null 2>&1 || true
+echo '[PASS] Network rollback completed.'
+RB
+ chmod 0700 "$ROLLBACK"
+}
+rollback_now(){ [[ -x "$ROLLBACK" ]] || { fail 'Rollback executable missing.'; return 1; }; "$ROLLBACK"; }
+commit_now(){
+ [[ -r "$STATE" ]] || { fail 'No pending migration.'; return 1; }
+ . "$STATE"
+ [[ "${PENDING:-false}" == true ]] || { fail 'No pending migration.'; return 1; }
+ (( $(date +%s) < DEADLINE )) || { fail 'Rollback deadline expired.'; return 1; }
+ systemctl is-active --quiet systemd-networkd || return 1
+ ping -c 2 -W 2 "$GW" >/dev/null 2>&1 || return 1
+ getent hosts portal.domotz.com >/dev/null || return 1
+ curl -fsSIL --max-time 15 https://portal.domotz.com/ >/dev/null || return 1
+ systemctl disable --now domotz-network-rollback.timer >/dev/null 2>&1 || return 1
+ sed -i 's/^PENDING=.*/PENDING=false/' "$STATE"
+ pass 'Migration committed and rollback timer canceled.'
+}
+if [[ "$ACTION" == rollback ]]; then rollback_now; exit $?; fi
+if [[ "$ACTION" == commit ]]; then commit_now; exit $?; fi
+if [[ -r "$STATE" ]] && grep -qx 'PENDING=true' "$STATE"; then
+ fail 'A network migration is pending. Commit or roll back before running provisioning again.'; exit 1
+fi
+if [[ -z "$MODE" ]]; then
+ [[ -t 0 ]] || { echo 'Use a terminal or --yolo.'; exit 2; }
+ echo '1) Interactive  2) YOLO'
+ read -r -p 'Mode [1/2]: ' answer
+ case "$answer" in 1) MODE=interactive;; 2) MODE=yolo;; *) exit 2;; esac
+fi
+section "DOMOTZ PI PROVISIONER $VERSION"
+info "Mode: $MODE"
+reject_link "$LAUNCHER"
+[[ "$(readlink -f "$0")" == "$(readlink -f "$LAUNCHER" 2>/dev/null)" ]] || install -o root -g root -m 0755 "$0" "$LAUNCHER"
+section 'SYSTEM AND PACKAGE PREFLIGHT'
+[[ -r /etc/os-release ]] && . /etc/os-release
+[[ "${ID:-}" == debian || "${ID:-}" == raspbian ]] || warn 'OS is not identified as Debian/Raspbian.'
+info "OS: ${PRETTY_NAME:-unknown}; architecture: $(dpkg --print-architecture)"
+install -d -o root -g systemd-journal -m 2755 /var/log/journal
+systemd-tmpfiles --create --prefix /var/log/journal >/dev/null 2>&1 || warn 'Persistent journal permissions check failed.'
+journalctl --flush >/dev/null 2>&1 || warn 'Persistent journal flush failed.'
+getent hosts deb.debian.org >/dev/null || { fail 'DNS failed.'; exit 1; }
+[[ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" == yes ]] || warn 'Clock synchronization not confirmed.'
+[[ -z "$(dpkg --audit)" ]] || { fail 'dpkg audit failed.'; exit 1; }
+apt-get check >/dev/null || { fail 'APT dependencies invalid.'; exit 1; }
+apt-get update || { fail 'APT update failed.'; exit 1; }
+PENDING_BEFORE="$(apt list --upgradable 2>/dev/null | awk 'NR>1{n++}END{print n+0}')"
+FREE_MB="$(df -Pk / | awk 'NR==2{print int($4/1024)}')"
+((FREE_MB>=2048)) || { fail 'Less than 2048 MiB free on root.'; exit 1; }
+PLAN=$LOGDIR/full-upgrade-plan.log
+reject_link "$PLAN"
+apt-get --simulate full-upgrade >"$PLAN" 2>&1 || { fail 'Full-upgrade simulation failed.'; exit 1; }
+REMOVALS="$(grep -c '^Remv ' "$PLAN" || true)"
+if ((REMOVALS)); then
+ grep '^Remv ' "$PLAN"
+ if [[ "$MODE" == interactive ]]; then read -r -p 'Approve proposed package removals? [y/N]: ' answer; [[ "$answer" =~ ^[Yy]([Ee][Ss])?$ ]] || exit 1; fi
+fi
+section 'SYSTEM UPDATE'
+if ((PENDING_BEFORE)); then
+ DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::='--force-confold' full-upgrade || { fail 'Full upgrade failed.'; exit 1; }
+fi
+PENDING_AFTER="$(apt list --upgradable 2>/dev/null | awk 'NR>1{n++}END{print n+0}')"
+((PENDING_AFTER==0)) && pass 'No pending updates.' || warn "$PENDING_AFTER updates remain."
+section 'DOMOTZ INSTALLATION'
+DEBIAN_FRONTEND=noninteractive apt-get install -y snapd unattended-upgrades ca-certificates curl || { fail 'Package installation failed.'; exit 1; }
+systemctl enable --now snapd.socket >/dev/null || { fail 'snapd socket unavailable.'; exit 1; }
+[[ -e /snap || ! -d /var/lib/snapd/snap ]] || ln -s /var/lib/snapd/snap /snap
+if snap list "$SNAP" >/dev/null 2>&1; then EXISTING=true; pass 'Existing Domotz preserved.'; else
+ timeout 180 snap wait system seed.loaded || { fail 'snapd did not finish seeding within 180 seconds.'; exit 1; }
+ for attempt in 1 2 3; do
+  if snap install "$SNAP"; then INSTALLED=true; break; fi
+  if snap list "$SNAP" >/dev/null 2>&1; then EXISTING=true; break; fi
+  ((attempt==3)) && { fail 'Domotz installation failed after three attempts.'; exit 1; }
+  warn "Snap install attempt $attempt failed; retrying in 15 seconds."
+  sleep 15
+ done
+fi
+for iface in firewall-control network-observe raw-usb shutdown system-observe; do
+ plug="$SNAP:$iface"
+ snap connections "$SNAP" 2>/dev/null | awk -v p="$plug" '$2==p&&$3!="-"{ok=1}END{exit !ok}' || snap connect "$plug" || fail "Unable to connect $plug"
+done
+reject_link /etc/modules
+touch /etc/modules
+grep -Eq '^[[:space:]]*tun([[:space:]]*#.*)?$' /etc/modules || echo tun >>/etc/modules
+modprobe tun || fail 'TUN module unavailable.'
+[[ -c /dev/net/tun ]] || warn '/dev/net/tun unavailable.'
+if [[ "$INSTALLED" == true || "$RESTART_DOMOTZ" == true ]]; then snap restart "$SNAP" && RESTARTED=true || fail 'Domotz restart failed.'; else pass 'Existing Domotz restart skipped.'; fi
+snap services "$SNAP" 2>/dev/null | awk 'NR>1&&$3=="active"{ok=1}END{exit !ok}' || fail 'Domotz service not active.'
+section 'WEBUI DETECTION'
+LAN_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++)if($i=="src"){print $(i+1);exit}}')"
+for n in 1 2 3 4 5 6; do
+ # Only accept port 3000 when owned by a Domotz process, then verify HTTP.
+ if ss -lntpH 2>/dev/null | grep -E ':3000[[:space:]].*domotz_node' >/dev/null; then
+  CODE="$(curl --noproxy '*' -sS -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:3000/ 2>/dev/null || true)"
+  if [[ "$CODE" =~ ^[234][0-9][0-9]$ ]]; then WEBUI="http://${LAN_IP:-127.0.0.1}:3000"; break; fi
+ fi
+ [[ "$INSTALLED" == true ]] || break
+ sleep 5
+done
+[[ -n "$WEBUI" ]] && pass "Domotz WebUI: $WEBUI" || info 'Domotz WebUI not detected; service validation is independent.'
+section 'AUTOMATIC UPDATE POLICY'
+AUTO=/etc/apt/apt.conf.d/20auto-upgrades
+LOCAL=/etc/apt/apt.conf.d/52-domotz-pi-provisioner
+reject_link "$AUTO"; reject_link "$LOCAL"
+backup_once "$AUTO"; backup_once "$LOCAL"
+cat >"$AUTO" <<'APT'
+APT::Periodic::Enable "1";
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+APT::Periodic::AutocleanInterval "7";
+APT
+cat >"$LOCAL" <<APT
+#clear Unattended-Upgrade::Origins-Pattern;
+Unattended-Upgrade::Origins-Pattern {
+ "origin=Debian,codename=\${distro_codename},label=Debian";
+ "origin=Debian,codename=\${distro_codename}-updates";
+ "origin=Debian,codename=\${distro_codename},label=Debian-Security";
+ "origin=Debian,codename=\${distro_codename}-security,label=Debian-Security";
+ "origin=Raspberry Pi Foundation";
+};
+Unattended-Upgrade::Remove-Unused-Dependencies "true";
+Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
+Unattended-Upgrade::Automatic-Reboot "true";
+Unattended-Upgrade::Automatic-Reboot-WithUsers "false";
+Unattended-Upgrade::Automatic-Reboot-Time "$REBOOT_TIME";
+APT
+chmod 0644 "$AUTO" "$LOCAL"
+apt-config dump >/dev/null || fail 'APT policy parsing failed.'
+for timer in apt-daily.timer apt-daily-upgrade.timer; do systemctl enable --now "$timer" >/dev/null || fail "Cannot enable $timer"; done
+# The migration is opt-in and limited to a straightforward DHCP uplink. Do not
+# attempt to infer how to migrate complex or static network configurations.
+network_migration(){
+ section 'OPTIONAL NETWORK MIGRATION'
+ for c in nmcli netplan networkctl ping sshd ss; do command -v "$c" >/dev/null || { fail "Missing $c; no network changes made."; return 1; }; done
+ systemctl is-active --quiet NetworkManager || { info 'NetworkManager not active; migration not required.'; return 0; }
+ local iface gw ipaddr uuid method mac port answer deadline
+ iface="$(ip -4 route show default | awk 'NR==1{for(i=1;i<=NF;i++)if($i=="dev"){print $(i+1);exit}}')"
+ gw="$(ip -4 route show default | awk 'NR==1{for(i=1;i<=NF;i++)if($i=="via"){print $(i+1);exit}}')"
+ ipaddr="$(ip -4 route get "$gw" 2>/dev/null | awk '{for(i=1;i<=NF;i++)if($i=="src"){print $(i+1);exit}}')"
+ uuid="$(nmcli -t -f UUID,DEVICE connection show --active | awk -F: -v d="$iface" '$2==d{print $1;exit}')"
+ method="$(nmcli -g ipv4.method connection show "$uuid" 2>/dev/null || true)"
+ mac="$(cat "/sys/class/net/$iface/address" 2>/dev/null || true)"
+ [[ -n "$iface" && -n "$gw" && -n "$ipaddr" && -n "$uuid" && -n "$mac" && "$method" == auto ]] || { fail 'Migration requires a verified DHCP management connection; no changes made.'; return 1; }
+ sshd -t || { fail 'SSH configuration invalid.'; return 1; }
+ port="$(ss -lntpH | awk '/sshd|"ssh"/{split($4,a,":");print a[length(a)]}' | sort -nu | head -1)"
+ [[ "$port" =~ ^[0-9]+$ ]] || { fail 'Cannot discover SSH listener; no changes made.'; return 1; }
+ ping -c 2 -W 2 "$gw" >/dev/null 2>&1 || return 1
+ getent hosts portal.domotz.com >/dev/null || return 1
+ curl -fsSIL --max-time 15 https://portal.domotz.com/ >/dev/null || return 1
+ info "Management: $iface $ipaddr via $gw, SSH port $port, MAC $mac"
+ if [[ "$MODE" == interactive ]]; then
+  read -r -p 'Migrate to systemd-networkd with automatic rollback? [y/N]: ' answer
+  [[ "$answer" =~ ^[Yy]([Ee][Ss])?$ ]] || { info 'Migration declined.'; return 0; }
+ fi
+ # Never erase existing Netplan definitions. Back up before applying changes.
+ [[ ! -e "$NETPLAN" ]] || { fail 'Provisioner Netplan destination exists; refusing overwrite.'; return 1; }
+ reject_link "$ARCHIVE"; reject_link "$STATE"
+ tar -czf "$ARCHIVE" --ignore-failed-read /etc/netplan /etc/NetworkManager/system-connections /etc/systemd/network || return 1
+ tar -tzf "$ARCHIVE" >/dev/null || return 1
+ chmod 0600 "$ARCHIVE"
+ deadline=$(( $(date +%s) + ROLLBACK_SECONDS ))
+ printf "PENDING=true\nDEADLINE=%s\nGW='%s'\n" "$deadline" "$gw" >"$STATE"; chmod 0600 "$STATE"
+ write_rollback
+ cat >/etc/systemd/system/domotz-network-rollback.service <<UNIT
+[Unit]
+Description=Rollback uncommitted Domotz network migration
+[Service]
+Type=oneshot
+ExecStart=$ROLLBACK
+UNIT
+ cat >/etc/systemd/system/domotz-network-rollback.timer <<UNIT
+[Unit]
+Description=Persistent network migration rollback deadline
+[Timer]
+OnCalendar=$(date -d "@$deadline" '+%Y-%m-%d %H:%M:%S')
+Persistent=true
+Unit=domotz-network-rollback.service
+[Install]
+WantedBy=timers.target
+UNIT
+ systemctl daemon-reload
+ systemctl enable --now domotz-network-rollback.timer >/dev/null || { fail 'Rollback timer could not be armed; no network changes made.'; return 1; }
+ systemctl is-active --quiet domotz-network-rollback.timer || return 1
+ cat >"$NETPLAN" <<NETPLAN
+network:
+  version: 2
+  renderer: networkd
+  ethernets:
+    $iface:
+      dhcp4: true
+      dhcp6: true
+      dhcp-identifier: mac
+NETPLAN
+ chmod 0600 "$NETPLAN"
+ netplan generate || { fail 'Netplan generation failed; rollback remains armed.'; return 1; }
+ systemctl enable systemd-networkd.service >/dev/null || return 1
+ systemctl disable --now NetworkManager.service >/dev/null 2>&1 || true
+ systemctl start systemd-networkd.service || return 1
+ netplan apply || { fail 'Netplan apply failed; rollback remains armed.'; return 1; }
+ sleep 12
+ systemctl is-active --quiet systemd-networkd && ping -c 2 -W 2 "$gw" >/dev/null 2>&1 && getent hosts portal.domotz.com >/dev/null && curl -fsSIL --max-time 15 https://portal.domotz.com/ >/dev/null || { fail 'Migration validation failed; rollback remains armed.'; return 1; }
+ ss -lntpH | grep -Eq ":$port[[:space:]].*(sshd|\"ssh\")" || { fail 'Original SSH listener missing; rollback remains armed.'; return 1; }
+ if [[ "$MODE" == yolo ]]; then commit_now; else
+  info "Migration validated. Rollback deadline: $(date -d "@$deadline" -Is)."
+  read -r -p 'Keep network changes? [y/N]: ' answer
+  [[ "$answer" =~ ^[Yy]([Ee][Ss])?$ ]] && commit_now || { rollback_now; return 1; }
+ fi
+}
+# Pinned installer digest is required before executing any downloaded code.
+dynavlan_stage(){
+ section 'DYNAVLAN STAGING'
+ local installer=$STATEDIR/dynavlan-get.sh actual
+ if ! command -v dynavlan >/dev/null; then
+  [[ "$DYNAVLAN_INSTALLER_SHA256" =~ ^[a-fA-F0-9]{64}$ ]] || { warn 'dynavlan not installed. Supply a trusted DYNAVLAN_INSTALLER_SHA256 to install; no installer executed.'; return 0; }
+  reject_link "$installer"
+  curl -fsSL --retry 2 https://raw.githubusercontent.com/pereljon/dynavlan/main/get.sh -o "$installer" || return 1
+  printf '%s  %s\n' "$DYNAVLAN_INSTALLER_SHA256" "$installer" | sha256sum -c - || { fail 'dynavlan installer digest mismatch.'; return 1; }
+  chmod 0700 "$installer"
+  bash "$installer" "$DYNAVLAN_VERSION" || return 1
+ fi
+ actual="$(dynavlan --version 2>/dev/null | awk 'NR==1{print $2}')"
+ [[ "$actual" == "${DYNAVLAN_VERSION#v}" ]] || { fail "dynavlan version mismatch: $actual"; return 1; }
+ [[ -f /etc/dynavlan.conf ]] || { fail 'dynavlan configuration missing.'; return 1; }
+ if grep -qE '^#?RESTART_SNAPS=' /etc/dynavlan.conf; then sed -Ei 's|^#?RESTART_SNAPS=.*|RESTART_SNAPS="domotzpro-agent-publicstore"|' /etc/dynavlan.conf; else printf '\nRESTART_SNAPS="domotzpro-agent-publicstore"\n' >>/etc/dynavlan.conf; fi
+ if [[ "$VLANS" == true ]]; then
+  dynavlan --dry-run || return 1
+  if [[ "$MODE" == interactive ]]; then read -r -p 'Apply discovered VLANs now? [y/N]: ' answer; [[ "$answer" =~ ^[Yy]([Ee][Ss])?$ ]] || return 0; fi
+  dynavlan --boot || return 1
+  dynavlan --status || return 1
+  systemctl enable --now dynavlan.timer || return 1
+ else info 'dynavlan installed; VLAN application deferred.'; fi
+}
+if [[ "$MIGRATE" == true ]]; then network_migration || { fail 'Network migration stage failed.'; exit 1; }; fi
+# Only stage dynavlan when requested or when it is already present. This avoids
+# introducing unreviewed installers into ordinary collector maintenance runs.
+if [[ "$VLANS" == true ]] || command -v dynavlan >/dev/null 2>&1; then dynavlan_stage || { fail 'dynavlan stage failed.'; exit 1; }; fi
+section 'REBOOT STATUS'
+if [[ -f /var/run/reboot-required ]]; then
+ REBOOT_REQUIRED=true
+ warn 'Reboot required.'
+ if [[ "$MODE" == interactive ]]; then read -r -p 'Reboot now? [y/N]: ' answer; [[ "$answer" =~ ^[Yy]([Ee][Ss])?$ ]] && { sync; systemctl reboot; }; fi
+else pass 'No reboot required.'; fi
+section 'FINAL REPORT'
+printf 'Version: %s\nMode: %s\nUpdates before: %s\nUpdates remaining: %s\nExisting collector: %s\nInstalled this run: %s\nDomotz restarted: %s\nWebUI detected: %s\nWebUI address: %s\nReboot required: %s\nErrors: %s\nWarnings: %s\n' "$VERSION" "$MODE" "$PENDING_BEFORE" "$PENDING_AFTER" "$EXISTING" "$INSTALLED" "$RESTARTED" "$( [[ -n "$WEBUI" ]] && echo true || echo false )" "${WEBUI:-not detected}" "$REBOOT_REQUIRED" "$ERRORS" "$WARNINGS"
+if ((ERRORS)); then fail 'BETA PROVISIONING FAILED'; exit 1; fi
+pass 'BETA PROVISIONING COMPLETED.'
+[[ "$INSTALLED" == true && -n "$WEBUI" ]] && info "Complete first-time Domotz activation at $WEBUI"
+exit 0
